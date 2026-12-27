@@ -31,6 +31,9 @@ namespace SsdpCore
         private volatile bool _scanning;
         private volatile bool _disposed;
 
+        // A sender can put an overlong name in every packet; one line, then one a minute.
+        private readonly LogThrottle _overlongNameLog = new LogThrottle();
+
         public event EventHandler<MdnsService> ServiceFound;
 
         public MdnsScanner(Action<TraceLevel, string> log = null)
@@ -382,7 +385,7 @@ namespace SsdpCore
         /// Parse a DNS response packet and extract service info.
         /// We look for PTR, SRV, A, and TXT records.
         /// </summary>
-        private List<MdnsService> ParseDnsResponse(byte[] data, IPAddress senderIp, List<string> queryTypes)
+        internal List<MdnsService> ParseDnsResponse(byte[] data, IPAddress senderIp, List<string> queryTypes)
         {
             var services = new List<MdnsService>();
 
@@ -415,6 +418,7 @@ namespace SsdpCore
                 var aRecords = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 var txtRecords = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
 
+                int overlongNames = 0;
                 int totalRecords = ancount + nscount + arcount;
                 for (int i = 0; i < totalRecords && offset < data.Length; i++)
                 {
@@ -430,10 +434,24 @@ namespace SsdpCore
                     int rdEnd = offset + rdLength;
                     if (rdEnd > data.Length) break;
 
+                    // A record whose owner name is too long to be a name is stepped over.
+                    if (rName == null)
+                    {
+                        overlongNames++;
+                        offset = rdEnd;
+                        continue;
+                    }
+
                     switch (rType)
                     {
                         case 12: // PTR
                             var ptrTarget = ReadDnsName(data, ref offset);
+                            if (ptrTarget == null)
+                            {
+                                overlongNames++;
+                                offset = rdEnd;
+                                break;
+                            }
                             ptrRecords.Add((rName, ptrTarget));
                             break;
 
@@ -445,7 +463,8 @@ namespace SsdpCore
                                 ushort port = (ushort)((data[offset + 4] << 8) | data[offset + 5]);
                                 int srvOffset = offset + 6;
                                 var srvHost = ReadDnsName(data, ref srvOffset);
-                                srvRecords[rName] = (srvHost, port);
+                                if (srvHost == null) overlongNames++;
+                                else srvRecords[rName] = (srvHost, port);
                             }
                             offset = rdEnd;
                             break;
@@ -480,6 +499,11 @@ namespace SsdpCore
                             offset = rdEnd;
                             break;
                     }
+                }
+
+                if (overlongNames > 0 && _overlongNameLog.ShouldLog(out var heldBack))
+                {
+                    _log(TraceLevel.Verbose, $"Skipped {overlongNames} record(s) from {senderIp} with a name longer than DNS allows{LogThrottle.Suffix(heldBack)}");
                 }
 
                 // Build services from PTR → SRV → A chain
@@ -593,14 +617,23 @@ namespace SsdpCore
                 && ptr.EndsWith("." + qt, StringComparison.OrdinalIgnoreCase);
         }
 
+        // The longest name DNS allows on the wire: every label's length byte and text,
+        // plus the zero byte that ends the name.
+        private const int MaxDnsNameBytes = 255;
+
         /// <summary>
         /// Read a DNS name from wire format, handling compression pointers.
+        /// Null when the labels add up to more than a DNS name can hold: that is not a
+        /// name, and reading stops there, so a packet cannot make one name cost more than
+        /// 255 bytes of work. <paramref name="offset"/> is still left after the name's
+        /// place in the packet, so the caller can step over the record.
         /// </summary>
-        private static string ReadDnsName(byte[] data, ref int offset)
+        internal static string ReadDnsName(byte[] data, ref int offset)
         {
             var parts = new List<string>();
             int jumps = 0;
             int savedOffset = -1;
+            int wireBytes = 1;  // the ending zero byte
 
             while (offset < data.Length && jumps < 20)
             {
@@ -620,6 +653,16 @@ namespace SsdpCore
                     offset = pointer;
                     jumps++;
                     continue;
+                }
+
+                wireBytes += 1 + len;
+                if (wireBytes > MaxDnsNameBytes)
+                {
+                    // Before any pointer the labels sit in the record itself, so the
+                    // rest of them are stepped over without being read.
+                    if (savedOffset >= 0) offset = savedOffset;
+                    else SkipDnsName(data, ref offset);
+                    return null;
                 }
 
                 offset++;

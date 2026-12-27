@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Net;
@@ -47,6 +48,13 @@ namespace SsdpCore
         // LOCATION. A device that needs more hops than this is broken.
         private const int MaxRedirectHops = 3;
 
+        // Why a URL outside private, link-local and unique-local space is refused, as the log says it.
+        private const string NotLanScoped = "not a LAN-scoped IP URL";
+
+        // The ports RefuseOwnAddressOnPorts names. Replaced whole on every call and never
+        // changed in place, so a reader that has taken the reference has a stable set.
+        private static volatile HashSet<int> _refusedOwnPorts = new HashSet<int>();
+
         // One shared client for all fetches (socket pooling); per-call deadlines
         // come from a linked CancellationTokenSource, not HttpClient.Timeout.
         private static readonly HttpClient _http = new HttpClient(
@@ -73,12 +81,58 @@ namespace SsdpCore
         /// IPv6 unwrapped), fe80::/10 or fc00::/7 (IPv6). DNS names, loopback,
         /// CGNAT (100.64/10) and everything else are refused. Redirects are
         /// followed at most 3 hops, each re-validated by the same rule.
+        /// A URL at one of this computer's own addresses is refused as well when
+        /// its port is one named with <see cref="RefuseOwnAddressOnPorts"/>.
         /// </remarks>
-        public static async Task<bool> FetchAsync(
+        public static Task<bool> FetchAsync(
             SsdpDevice device,
             int timeoutMs = DefaultTimeoutMs,
             CancellationToken cancellationToken = default,
             Action<TraceLevel, string> log = null)
+        {
+            return FetchCoreAsync(device, timeoutMs, cancellationToken, log, _http, _refusedOwnPorts, LocalNetwork.OwnAddresses);
+        }
+
+        /// <summary>
+        /// Name the ports on this computer that a description fetch must not reach. A
+        /// LOCATION, or a redirect target, whose address is one of this computer's own
+        /// addresses and whose port is one of these is refused. A program that serves HTTP
+        /// on this computer passes its own listener ports, so that a device on the network
+        /// cannot have the fetch call the program back as a local caller. Other ports on
+        /// this computer stay reachable, so a device that runs on the same computer is
+        /// still named.
+        /// </summary>
+        /// <param name="ports">The ports to refuse. Replaces the ports named before; null
+        /// or empty clears them, and then no own address is refused.</param>
+        /// <remarks>Safe to call at any time, from any thread. A fetch already running
+        /// keeps the ports it started with.</remarks>
+        public static void RefuseOwnAddressOnPorts(IEnumerable<int> ports)
+        {
+            var set = new HashSet<int>();
+            if (ports != null)
+            {
+                foreach (var port in ports) set.Add(port);
+            }
+            // The set is never changed after this; readers take the reference once.
+            _refusedOwnPorts = set;
+        }
+
+        /// <summary>The ports named by <see cref="RefuseOwnAddressOnPorts"/>, as they stand now.</summary>
+        internal static ICollection<int> RefusedOwnPorts => _refusedOwnPorts;
+
+        /// <summary>
+        /// The fetch itself, with what the public overload takes from the process passed
+        /// in: the HTTP client, the refused ports, and how this computer's own addresses
+        /// are read.
+        /// </summary>
+        internal static async Task<bool> FetchCoreAsync(
+            SsdpDevice device,
+            int timeoutMs,
+            CancellationToken cancellationToken,
+            Action<TraceLevel, string> log,
+            HttpClient http,
+            ICollection<int> refusedOwnPorts,
+            Func<ICollection<IPAddress>> readOwnAddresses)
         {
             log = SsdpTrace.Wrap(log);
             if (device == null || string.IsNullOrEmpty(device.Location))
@@ -91,9 +145,20 @@ namespace SsdpCore
                 return false;
             }
 
-            if (!IsLanScopedLocation(device.Location, out var locationUri))
+            // This computer's addresses are read once for this fetch and serve every
+            // redirect hop; they change over time, so the next fetch reads them again.
+            // Nothing is read while no port is refused. Left null when they cannot be
+            // read, which refuses any URL on a refused port.
+            ICollection<IPAddress> ownAddresses = null;
+            if (refusedOwnPorts != null && refusedOwnPorts.Count > 0)
             {
-                log(TraceLevel.Verbose, $"Refusing description fetch — LOCATION is not a LAN-scoped IP URL: {device.Location}");
+                try { ownAddresses = readOwnAddresses(); }
+                catch { ownAddresses = null; }
+            }
+
+            if (!IsLanScopedLocation(device.Location, refusedOwnPorts, ownAddresses, out var locationUri, out var refusal))
+            {
+                log(TraceLevel.Verbose, $"Refusing description fetch — LOCATION is {refusal}: {device.Location}");
                 return false;
             }
 
@@ -114,7 +179,7 @@ namespace SsdpCore
                         {
                             // Default completion option buffers the whole body, so
                             // the deadline covers the read as well as the connect.
-                            response = await _http.GetAsync(current, cts.Token).ConfigureAwait(false);
+                            response = await http.GetAsync(current, cts.Token).ConfigureAwait(false);
                             var status = (int)response.StatusCode;
                             var isRedirect = status == 301 || status == 302 || status == 303
                                           || status == 307 || status == 308;
@@ -135,9 +200,11 @@ namespace SsdpCore
                             // work — a relative Location keeps the already-validated
                             // IP-literal host and passes the gate naturally.
                             var next = location.IsAbsoluteUri ? location : new Uri(current, location);
-                            if (!IsLanScopedLocation(next.AbsoluteUri, out var validated))
+                            if (!IsLanScopedLocation(next.AbsoluteUri, refusedOwnPorts, ownAddresses, out var validated, out var redirectRefusal))
                             {
-                                log(TraceLevel.Verbose, $"Refusing off-LAN redirect from {current} to {next}");
+                                log(TraceLevel.Verbose, redirectRefusal == NotLanScoped
+                                    ? $"Refusing off-LAN redirect from {current} to {next}"
+                                    : $"Refusing redirect from {current} to {next} — the target is {redirectRefusal}");
                                 return false;
                             }
                             response.Dispose();
@@ -197,9 +264,22 @@ namespace SsdpCore
         // (fc00::/7) space. DNS names are refused outright — a hostname can
         // resolve anywhere, including back out to the internet, and a discovery
         // library has no business following a LAN advertisement off the LAN.
-        private static bool IsLanScopedLocation(string location, out Uri uri)
+        //
+        // On top of that, a URL at one of this computer's own addresses is refused when
+        // its port is one of refusedOwnPorts. ownAddresses is the set to compare with, in
+        // the form LocalNetwork.Normalize gives; null means the addresses could not be
+        // read, and then every URL on a refused port is refused.
+        //
+        // refusal says why, in words that follow "is": null when the URL is accepted.
+        internal static bool IsLanScopedLocation(
+            string location,
+            ICollection<int> refusedOwnPorts,
+            ICollection<IPAddress> ownAddresses,
+            out Uri uri,
+            out string refusal)
         {
             uri = null;
+            refusal = NotLanScoped;
             if (!Uri.TryCreate(location, UriKind.Absolute, out var parsed)) return false;
             if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return false;
             if (!IPAddress.TryParse(parsed.Host.Trim('[', ']'), out var ip)) return false;
@@ -236,7 +316,22 @@ namespace SsdpCore
                 return false;
             }
 
+            if (refusedOwnPorts != null && refusedOwnPorts.Contains(parsed.Port))
+            {
+                if (ownAddresses == null)
+                {
+                    refusal = $"on port {parsed.Port}, which is refused on this computer's own addresses, and those addresses could not be read";
+                    return false;
+                }
+                if (ownAddresses.Contains(LocalNetwork.Normalize(ip)))
+                {
+                    refusal = $"this computer's own address on port {parsed.Port}, which is refused";
+                    return false;
+                }
+            }
+
             uri = parsed;
+            refusal = null;
             return true;
         }
     }

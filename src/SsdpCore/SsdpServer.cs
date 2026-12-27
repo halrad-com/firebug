@@ -6,6 +6,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace SsdpCore
 {
@@ -35,9 +36,30 @@ namespace SsdpCore
         private const int RateLimitWindowMs = 1000;
 
         // Explicit, user-curated banned peers. M-SEARCH from these is dropped silently
-        // before MX sleep / response composition. No heuristics, no auto-add.
+        // before the reply delay / response composition. No heuristics, no auto-add.
         private HashSet<IPAddress> _bannedPeers = new HashSet<IPAddress>();
         private readonly object _bannedPeersLock = new object();
+
+        /// <summary>
+        /// The most searches that can be waiting out their reply delay at one time, over
+        /// all interfaces. Each waiting search holds a timer and the datagrams it will
+        /// send, so this bounds the memory and the burst of answers a flood of searches
+        /// can build up. A search that arrives while this many are waiting is dropped.
+        /// One sender is held to <see cref="MaxRequestsPerSecond"/> and waits half a second
+        /// at most, so reaching this takes more than a dozen control points all searching
+        /// at their limit in the same half second.
+        /// </summary>
+        internal const int MaxSearchesInFlight = 64;
+        private int _searchesInFlight;
+
+        // This computer's own addresses, read at each start. A search from one of them is
+        // answered whatever subnet the address is on.
+        private volatile HashSet<IPAddress> _ownAddresses = new HashSet<IPAddress>();
+
+        // Dropped searches can arrive as fast as packets do; each kind gets one line, then
+        // at most one a minute carrying the count.
+        private readonly LogThrottle _scopeDropLog = new LogThrottle();
+        private readonly LogThrottle _capDropLog = new LogThrottle();
 
         private class RateLimitEntry
         {
@@ -102,6 +124,16 @@ namespace SsdpCore
                 return;
             }
 
+            try
+            {
+                _ownAddresses = LocalNetwork.OwnAddresses();
+            }
+            catch (Exception ex)
+            {
+                _ownAddresses = new HashSet<IPAddress>();
+                _log(TraceLevel.Warning, $"Could not list this computer's own addresses; a search from one of them is judged by subnet alone: {ex.Message}");
+            }
+
             _sockets = new List<SocketContext>();
             _notifyTimers = new List<Timer>();
             _running = true;  // Set BEFORE starting threads to avoid race condition
@@ -111,13 +143,19 @@ namespace SsdpCore
             {
                 try
                 {
-                    var context = new SocketContext { Address = address };
+                    var context = new SocketContext { Address = address, Mask = LocalNetwork.IPv4MaskOf(address) };
+                    if (context.Mask == null)
+                    {
+                        _log(TraceLevel.Info, $"No subnet mask found for {address}; searches arriving there are answered whatever their source");
+                    }
 
                     // Create listener socket for receiving M-SEARCH requests
                     var listenerSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                     listenerSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     listenerSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Broadcast, true);
                     listenerSocket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, SsdpConstants.MulticastTtl);
+                    // Answers leave from this socket; one sent to a closed port must not fail its next receive.
+                    UdpReceiveLoop.DisableConnectionReset(listenerSocket, _log);
                     listenerSocket.Bind(new IPEndPoint(address, SsdpConstants.Port));
                     listenerSocket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
                         new MulticastOption(multicastGroup, address));
@@ -378,69 +416,113 @@ namespace SsdpCore
         private void ListenForMSearch(object state)
         {
             var ctx = (SocketContext)state;
-            var buffer = new byte[1024];
             var host = ctx.Address.ToString();
 
             _log(TraceLevel.Info, $"SSDP listening on {host}");
 
-            while (_running)
-            {
-                EndPoint remoteEp = new IPEndPoint(0, 0);
-                int length;
-
-                try
+            UdpReceiveLoop.Run(
+                $"SSDP listener on {host}",
+                (byte[] buffer, ref EndPoint remoteEp) =>
+                    ctx.ListenerSocket.ReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref remoteEp),
+                () => _running,
+                (buffer, length, remoteEp) =>
                 {
-                    length = ctx.ListenerSocket.ReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref remoteEp);
-                }
-                catch
-                {
-                    break;
-                }
+                    var message = Encoding.ASCII.GetString(buffer, 0, length);
 
-                if (length == 0) continue;
+                    // Only process M-SEARCH requests
+                    if (!SsdpMessage.IsMSearch(message)) return;
 
-                var message = Encoding.ASCII.GetString(buffer, 0, length);
-
-                // Only process M-SEARCH requests
-                if (!SsdpMessage.IsMSearch(message)) continue;
-
-                // Process on thread pool to avoid blocking the listener
-                // (ProcessMSearch uses Thread.Sleep for SSDP MX delay)
-                var capturedMessage = message;
-                var capturedRemoteEp = remoteEp;
-                ThreadPool.QueueUserWorkItem(_ =>
-                {
+                    // The search is judged here, on the listener thread; only the delayed
+                    // answer of an accepted one is handed to a timer.
                     try
                     {
-                        ProcessMSearch(ctx, capturedMessage, capturedRemoteEp, host);
+                        ProcessMSearch(ctx, message, remoteEp, host);
                     }
                     catch (Exception ex)
                     {
                         _log(TraceLevel.Warning, $"Error processing M-SEARCH: {ex.Message}");
                     }
-                });
-            }
+                },
+                _log);
 
             _log(TraceLevel.Info, $"SSDP listener stopped on {host}");
         }
 
-        private void ProcessMSearch(SocketContext ctx, string message, EndPoint remoteEp, string host)
+        /// <summary>
+        /// Whether a search from <paramref name="source"/>, received on the interface that
+        /// holds <paramref name="localAddress"/>, is looked at any further: the source is
+        /// not banned, is in scope for that interface, and is inside its rate limit.
+        /// </summary>
+        internal bool AdmitSearch(IPAddress source, IPAddress localAddress, IPAddress ipv4Mask)
         {
-            // Banned peers: drop before any work — no MX sleep, no parse, no response.
-            var sourceAddr = (remoteEp as IPEndPoint)?.Address;
-            if (sourceAddr != null && IsBanned(sourceAddr))
+            // Banned peers: drop before any work — no parse, no reply delay, no response.
+            if (source != null && IsBanned(source))
             {
-                _log(TraceLevel.Verbose, $"Ignored M-SEARCH from banned peer {sourceAddr}");
-                return;
+                _log(TraceLevel.Verbose, $"Ignored M-SEARCH from banned peer {source}");
+                return false;
+            }
+
+            // An answer goes to the address the search names as its source, so a source
+            // that is not on this interface's subnet gets none.
+            if (source != null && !LocalNetwork.IsSearchSourceInScope(source, localAddress, ipv4Mask, _ownAddresses))
+            {
+                if (_scopeDropLog.ShouldLog(out var heldBack))
+                {
+                    _log(TraceLevel.Info, $"Ignored M-SEARCH from {source}: not on the subnet of {localAddress}{LogThrottle.Suffix(heldBack)}");
+                }
+                return false;
             }
 
             // Rate limiting: check if this source IP is sending too many requests
-            var sourceIp = sourceAddr?.ToString() ?? "unknown";
+            var sourceIp = source?.ToString() ?? "unknown";
             if (!CheckRateLimit(sourceIp))
             {
                 _log(TraceLevel.Warning, $"Rate limit exceeded for {sourceIp}, dropping M-SEARCH");
-                return;
+                return false;
             }
+
+            return true;
+        }
+
+        /// <summary>The number of searches waiting out their reply delay right now.</summary>
+        internal int SearchesInFlight => Volatile.Read(ref _searchesInFlight);
+
+        /// <summary>
+        /// Run <paramref name="send"/> after <paramref name="delayMs"/>, on a timer, so no
+        /// thread waits out the delay. False, with nothing scheduled, when
+        /// <see cref="MaxSearchesInFlight"/> answers are already waiting.
+        /// </summary>
+        internal bool ScheduleAnswer(int delayMs, Action send)
+        {
+            if (Interlocked.Increment(ref _searchesInFlight) > MaxSearchesInFlight)
+            {
+                Interlocked.Decrement(ref _searchesInFlight);
+                return false;
+            }
+
+            Task.Delay(delayMs).ContinueWith(_ =>
+            {
+                try
+                {
+                    send();
+                }
+                catch (Exception ex)
+                {
+                    _log(TraceLevel.Warning, $"Error answering M-SEARCH: {ex.Message}");
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _searchesInFlight);
+                }
+            }, TaskScheduler.Default);
+
+            return true;
+        }
+
+        private void ProcessMSearch(SocketContext ctx, string message, EndPoint remoteEp, string host)
+        {
+            var sourceAddr = (remoteEp as IPEndPoint)?.Address;
+            if (!AdmitSearch(sourceAddr, ctx.Address, ctx.Mask)) return;
 
             var headers = SsdpMessage.ParseHeaders(message);
 
@@ -463,37 +545,30 @@ namespace SsdpCore
                 mx = Math.Min(parsedMx, 5);  // Cap at 5 seconds
             }
 
-            var location = _getLocationUrl(host);
             var uuid = $"uuid:{_uuid}";
 
-            // Determine what to respond with
+            // Determine what to respond with: each entry is a search target and its USN
+            var answers = new List<KeyValuePair<string, string>>();
             if (st.Equals("ssdp:all", StringComparison.OrdinalIgnoreCase))
             {
                 // Respond with everything
-                Thread.Sleep(_random.Next(mx * 100));
-                SendSearchResponse(ctx.ListenerSocket, remoteEp, host, "upnp:rootdevice",
-                    SsdpMessage.BuildUsn(_uuid, "upnp:rootdevice"), location);
-                SendSearchResponse(ctx.ListenerSocket, remoteEp, host, uuid, uuid, location);
-                SendSearchResponse(ctx.ListenerSocket, remoteEp, host, _deviceType,
-                    SsdpMessage.BuildUsn(_uuid, _deviceType), location);
+                answers.Add(new KeyValuePair<string, string>("upnp:rootdevice", SsdpMessage.BuildUsn(_uuid, "upnp:rootdevice")));
+                answers.Add(new KeyValuePair<string, string>(uuid, uuid));
+                answers.Add(new KeyValuePair<string, string>(_deviceType, SsdpMessage.BuildUsn(_uuid, _deviceType)));
 
                 foreach (var serviceType in _additionalTypes)
                 {
-                    SendSearchResponse(ctx.ListenerSocket, remoteEp, host, serviceType,
-                        SsdpMessage.BuildUsn(_uuid, serviceType), location);
+                    answers.Add(new KeyValuePair<string, string>(serviceType, SsdpMessage.BuildUsn(_uuid, serviceType)));
                 }
             }
             else if (st.Equals("upnp:rootdevice", StringComparison.OrdinalIgnoreCase) ||
                      st.Equals(_deviceType, StringComparison.OrdinalIgnoreCase))
             {
-                Thread.Sleep(_random.Next(mx * 100));
-                SendSearchResponse(ctx.ListenerSocket, remoteEp, host, st,
-                    SsdpMessage.BuildUsn(_uuid, st), location);
+                answers.Add(new KeyValuePair<string, string>(st, SsdpMessage.BuildUsn(_uuid, st)));
             }
             else if (st.Equals(uuid, StringComparison.OrdinalIgnoreCase))
             {
-                Thread.Sleep(_random.Next(mx * 100));
-                SendSearchResponse(ctx.ListenerSocket, remoteEp, host, st, uuid, location);
+                answers.Add(new KeyValuePair<string, string>(st, uuid));
             }
             else
             {
@@ -502,12 +577,28 @@ namespace SsdpCore
                 {
                     if (st.Equals(serviceType, StringComparison.OrdinalIgnoreCase))
                     {
-                        Thread.Sleep(_random.Next(mx * 100));
-                        SendSearchResponse(ctx.ListenerSocket, remoteEp, host, st,
-                            SsdpMessage.BuildUsn(_uuid, st), location);
+                        answers.Add(new KeyValuePair<string, string>(st, SsdpMessage.BuildUsn(_uuid, st)));
                         break;
                     }
                 }
+            }
+
+            if (answers.Count == 0) return;
+
+            // The answer waits a random part of the searcher's MX, as SSDP asks.
+            var socket = ctx.ListenerSocket;
+            var scheduled = ScheduleAnswer(_random.Next(mx * 100), () =>
+            {
+                var location = _getLocationUrl(host);
+                foreach (var answer in answers)
+                {
+                    SendSearchResponse(socket, remoteEp, host, answer.Key, answer.Value, location);
+                }
+            });
+
+            if (!scheduled && _capDropLog.ShouldLog(out var heldBack))
+            {
+                _log(TraceLevel.Warning, $"{MaxSearchesInFlight} searches are already waiting for their answer; dropped an M-SEARCH from {sourceAddr}{LogThrottle.Suffix(heldBack)}");
             }
         }
 
@@ -614,6 +705,8 @@ namespace SsdpCore
         /// <summary>
         /// Replace the banned-peer set. M-SEARCH from these addresses is dropped silently.
         /// Pass an empty collection (or null) to clear. Unparseable entries are ignored.
+        /// An address is banned in whichever form it is written or seen: an IPv4 address
+        /// written as IPv6 (::ffff:a.b.c.d) is the IPv4 address.
         /// </summary>
         public void SetBannedPeers(IEnumerable<string> ips)
         {
@@ -624,7 +717,7 @@ namespace SsdpCore
                 {
                     if (string.IsNullOrWhiteSpace(s)) continue;
                     if (IPAddress.TryParse(s.Trim(), out var ip))
-                        set.Add(ip);
+                        set.Add(LocalNetwork.Normalize(ip));
                 }
             }
             lock (_bannedPeersLock) { _bannedPeers = set; }
@@ -634,7 +727,8 @@ namespace SsdpCore
         private bool IsBanned(IPAddress addr)
         {
             if (addr == null) return false;
-            lock (_bannedPeersLock) { return _bannedPeers.Contains(addr); }
+            var one = LocalNetwork.Normalize(addr);
+            lock (_bannedPeersLock) { return _bannedPeers.Contains(one); }
         }
 
         public void Dispose()
@@ -647,6 +741,7 @@ namespace SsdpCore
         private class SocketContext
         {
             public IPAddress Address;
+            public IPAddress Mask;  // Subnet mask of Address; null when it could not be learned
             public Socket ListenerSocket;
             public Socket NotifySocket;
             public Thread ListenerThread;

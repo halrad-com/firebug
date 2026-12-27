@@ -1,4 +1,8 @@
 using System;
+using System.IO;
+using System.Net;
+using System.Security;
+using System.Xml;
 
 namespace SsdpCore
 {
@@ -71,7 +75,7 @@ namespace SsdpCore
     <wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>
     <wsa:Action>{WsdConstants.ActionProbeMatches}</wsa:Action>
     <wsa:MessageID>{messageId}</wsa:MessageID>
-    <wsa:RelatesTo>{relatesToId}</wsa:RelatesTo>
+    <wsa:RelatesTo>{EscapeEchoedId(relatesToId)}</wsa:RelatesTo>
     <wsd:AppSequence InstanceId=""{instanceId}"" MessageNumber=""{messageNumber}"" />
   </soap:Header>
   <soap:Body>
@@ -103,7 +107,7 @@ namespace SsdpCore
     <wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>
     <wsa:Action>{WsdConstants.ActionGetResponse}</wsa:Action>
     <wsa:MessageID>{messageId}</wsa:MessageID>
-    <wsa:RelatesTo>{relatesToId}</wsa:RelatesTo>
+    <wsa:RelatesTo>{EscapeEchoedId(relatesToId)}</wsa:RelatesTo>
   </soap:Header>
   <soap:Body>
     <wsx:Metadata>
@@ -137,11 +141,38 @@ namespace SsdpCore
         }
 
         /// <summary>
-        /// Check if an incoming UDP message is a WS-Discovery Probe.
+        /// Check if an incoming UDP message is a WS-Discovery Probe: the text of its first
+        /// Action element, whatever prefix the sender gave the element, is exactly the Probe
+        /// action. A message that only contains the Probe action text somewhere, such as a
+        /// ProbeMatches (whose action begins with it), is not a Probe.
         /// </summary>
         public static bool IsProbe(string message)
         {
-            return !string.IsNullOrEmpty(message) && message.Contains(WsdConstants.ActionProbe);
+            // The text test comes first so that a datagram with no Probe action in it at
+            // all never reaches the XML reader.
+            if (string.IsNullOrEmpty(message) || !message.Contains(WsdConstants.ActionProbe))
+                return false;
+
+            // The reader stops at the Action element, so only the part of the message in
+            // front of it has to be well formed. A document type declaration is refused.
+            var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
+            try
+            {
+                using (var reader = XmlReader.Create(new StringReader(message.TrimStart('\uFEFF', ' ', '\t', '\r', '\n')), settings))
+                {
+                    while (reader.Read())
+                    {
+                        if (reader.NodeType != XmlNodeType.Element || reader.LocalName != "Action") continue;
+                        var action = reader.ReadElementContentAsString();
+                        return string.Equals(action.Trim(), WsdConstants.ActionProbe, StringComparison.Ordinal);
+                    }
+                }
+            }
+            catch (XmlException)
+            {
+                // Not XML up to an Action element: not a Probe.
+            }
+            return false;
         }
 
         /// <summary>
@@ -171,6 +202,15 @@ namespace SsdpCore
             if (end < 0) return null;
 
             return message.Substring(start, end - start).Trim();
+        }
+
+        // The MessageID a reply echoes is whatever the sender put between the tags, taken
+        // as raw text by ParseMessageId. Decoding it and escaping it again leaves an ID
+        // that was valid XML text exactly as it was sent, and turns any markup in it into
+        // text, so the sender cannot add elements to the reply.
+        private static string EscapeEchoedId(string id)
+        {
+            return string.IsNullOrEmpty(id) ? id : SecurityElement.Escape(WebUtility.HtmlDecode(id));
         }
     }
 }

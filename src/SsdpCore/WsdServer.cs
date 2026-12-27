@@ -34,6 +34,25 @@ namespace SsdpCore
         private const int MaxRequestsPerSecond = 5;
         private const int RateLimitWindowMs = 1000;
 
+        // The rate limiter's clock: milliseconds that only ever count up, so a window's
+        // start and "now" stay comparable however long the computer has been running.
+        private static readonly Stopwatch _uptime = Stopwatch.StartNew();
+        internal Func<long> RateLimitClock = () => _uptime.ElapsedMilliseconds;
+
+        // Explicit, user-curated banned peers. A Probe from one of these is dropped
+        // before the reply delay / response composition. No heuristics, no auto-add.
+        private HashSet<IPAddress> _bannedPeers = new HashSet<IPAddress>();
+        private readonly object _bannedPeersLock = new object();
+
+        // This computer's own addresses, read at each start. A Probe from one of them is
+        // answered whatever subnet the address is on.
+        private volatile HashSet<IPAddress> _ownAddresses = new HashSet<IPAddress>();
+
+        // Dropped Probes can arrive as fast as packets do; each kind gets one line, then
+        // at most one a minute carrying the count.
+        private readonly LogThrottle _banDropLog = new LogThrottle();
+        private readonly LogThrottle _scopeDropLog = new LogThrottle();
+
         /// <summary>
         /// Hello interval (half of a 30-minute max-age = 15 minutes)
         /// </summary>
@@ -83,6 +102,16 @@ namespace SsdpCore
                 return;
             }
 
+            try
+            {
+                _ownAddresses = LocalNetwork.OwnAddresses();
+            }
+            catch (Exception ex)
+            {
+                _ownAddresses = new HashSet<IPAddress>();
+                _log(TraceLevel.Warning, $"Could not list this computer's own addresses; a Probe from one of them is judged by subnet alone: {ex.Message}");
+            }
+
             _sockets = new List<SocketContext>();
             _notifyTimers = new List<Timer>();
             _running = true;
@@ -92,13 +121,19 @@ namespace SsdpCore
             {
                 try
                 {
-                    var context = new SocketContext { Address = address };
+                    var context = new SocketContext { Address = address, Mask = LocalNetwork.IPv4MaskOf(address) };
+                    if (context.Mask == null)
+                    {
+                        _log(TraceLevel.Info, $"No subnet mask found for {address}; Probes arriving there are answered whatever their source");
+                    }
 
                     // Listener socket for receiving Probes
                     var listenerSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
                     listenerSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                     listenerSocket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.Broadcast, true);
                     listenerSocket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, WsdConstants.MulticastTtl);
+                    // Answers leave from this socket; one sent to a closed port must not fail its next receive.
+                    UdpReceiveLoop.DisableConnectionReset(listenerSocket, _log);
                     listenerSocket.Bind(new IPEndPoint(address, WsdConstants.Port));
                     listenerSocket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
                         new MulticastOption(multicastGroup, address));
@@ -315,52 +350,76 @@ namespace SsdpCore
         private void ListenForProbes(object state)
         {
             var ctx = (SocketContext)state;
-            var buffer = new byte[4096];  // SOAP messages are larger than SSDP
             var host = ctx.Address.ToString();
 
             _log(TraceLevel.Info, $"WS-Discovery listening on {host}");
 
-            while (_running)
-            {
-                EndPoint remoteEp = new IPEndPoint(0, 0);
-                int length;
-
-                try
+            UdpReceiveLoop.Run(
+                $"WS-Discovery listener on {host}",
+                (byte[] buffer, ref EndPoint remoteEp) =>
+                    ctx.ListenerSocket.ReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref remoteEp),
+                () => _running,
+                (buffer, length, remoteEp) =>
                 {
-                    length = ctx.ListenerSocket.ReceiveFrom(buffer, 0, buffer.Length, SocketFlags.None, ref remoteEp);
-                }
-                catch
-                {
-                    break;
-                }
+                    var message = Encoding.UTF8.GetString(buffer, 0, length);
 
-                if (length == 0) continue;
+                    if (!WsdMessage.IsProbe(message)) return;
 
-                var message = Encoding.UTF8.GetString(buffer, 0, length);
-
-                if (!WsdMessage.IsProbe(message)) continue;
-
-                try
-                {
-                    ProcessProbe(ctx, message, remoteEp);
-                }
-                catch (Exception ex)
-                {
-                    _log(TraceLevel.Warning, $"Error processing Probe: {ex.Message}");
-                }
-            }
+                    try
+                    {
+                        ProcessProbe(ctx, message, remoteEp);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log(TraceLevel.Warning, $"Error processing Probe: {ex.Message}");
+                    }
+                },
+                _log);
 
             _log(TraceLevel.Info, $"WS-Discovery listener stopped on {host}");
         }
 
-        private void ProcessProbe(SocketContext ctx, string message, EndPoint remoteEp)
+        /// <summary>
+        /// Whether a Probe from <paramref name="source"/>, received on the interface that
+        /// holds <paramref name="localAddress"/>, is answered: the source is not banned,
+        /// is in scope for that interface, and is inside its rate limit.
+        /// </summary>
+        internal bool AdmitProbe(IPAddress source, IPAddress localAddress, IPAddress ipv4Mask)
         {
-            var sourceIp = (remoteEp as IPEndPoint)?.Address?.ToString() ?? "unknown";
+            // Banned peers: drop before any work — no parse, no reply delay, no response.
+            if (source != null && IsBanned(source))
+            {
+                if (_banDropLog.ShouldLog(out var heldBack))
+                {
+                    _log(TraceLevel.Verbose, $"Ignored Probe from banned peer {source}{LogThrottle.Suffix(heldBack)}");
+                }
+                return false;
+            }
+
+            // An answer goes to the address the Probe names as its source, so a source
+            // that is not on this interface's subnet gets none.
+            if (source != null && !LocalNetwork.IsSearchSourceInScope(source, localAddress, ipv4Mask, _ownAddresses))
+            {
+                if (_scopeDropLog.ShouldLog(out var heldBack))
+                {
+                    _log(TraceLevel.Info, $"Ignored Probe from {source}: not on the subnet of {localAddress}{LogThrottle.Suffix(heldBack)}");
+                }
+                return false;
+            }
+
+            var sourceIp = source?.ToString() ?? "unknown";
             if (!CheckRateLimit(sourceIp))
             {
                 _log(TraceLevel.Warning, $"Rate limit exceeded for {sourceIp}, dropping Probe");
-                return;
+                return false;
             }
+
+            return true;
+        }
+
+        private void ProcessProbe(SocketContext ctx, string message, EndPoint remoteEp)
+        {
+            if (!AdmitProbe((remoteEp as IPEndPoint)?.Address, ctx.Address, ctx.Mask)) return;
 
             var relatesToId = WsdMessage.ParseMessageId(message);
             if (string.IsNullOrEmpty(relatesToId))
@@ -413,9 +472,9 @@ namespace SsdpCore
             return addresses;
         }
 
-        private bool CheckRateLimit(string sourceIp)
+        internal bool CheckRateLimit(string sourceIp)
         {
-            var now = Environment.TickCount;
+            var now = RateLimitClock();
 
             lock (_rateLimitLock)
             {
@@ -460,6 +519,36 @@ namespace SsdpCore
             return true;
         }
 
+        /// <summary>
+        /// Replace the banned-peer set. A Probe from one of these addresses is dropped silently.
+        /// Pass an empty collection (or null) to clear. Unparseable entries are ignored.
+        /// Safe to call while the server runs: the next Probe is judged by the new set.
+        /// An address is banned in whichever form it is written or seen: an IPv4 address
+        /// written as IPv6 (::ffff:a.b.c.d) is the IPv4 address.
+        /// </summary>
+        public void SetBannedPeers(IEnumerable<string> ips)
+        {
+            var set = new HashSet<IPAddress>();
+            if (ips != null)
+            {
+                foreach (var s in ips)
+                {
+                    if (string.IsNullOrWhiteSpace(s)) continue;
+                    if (IPAddress.TryParse(s.Trim(), out var ip))
+                        set.Add(LocalNetwork.Normalize(ip));
+                }
+            }
+            lock (_bannedPeersLock) { _bannedPeers = set; }
+            _log(TraceLevel.Info, $"WS-Discovery banned-peer list updated: {set.Count} entries");
+        }
+
+        private bool IsBanned(IPAddress addr)
+        {
+            if (addr == null) return false;
+            var one = LocalNetwork.Normalize(addr);
+            lock (_bannedPeersLock) { return _bannedPeers.Contains(one); }
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
@@ -470,6 +559,7 @@ namespace SsdpCore
         private class SocketContext
         {
             public IPAddress Address;
+            public IPAddress Mask;  // Subnet mask of Address; null when it could not be learned
             public Socket ListenerSocket;
             public Socket NotifySocket;
             public Thread ListenerThread;

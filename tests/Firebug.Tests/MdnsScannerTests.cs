@@ -152,4 +152,154 @@ public class MdnsScannerTests
         var found = Keyed(MdnsScanKey.InstanceName, first, again);
         Assert.Same(first, Assert.Single(found));
     }
+
+    // How long a name may be. DNS allows 255 bytes on the wire for one name: every label's
+    // length byte and text, plus the zero byte that ends it. Compression pointers let a
+    // small packet spell a name far longer than that, even an endless one, so the reader
+    // stops at the limit and the record is passed over.
+
+    private static byte[] Name(params string[] labels)
+    {
+        var bytes = new List<byte>();
+        foreach (var label in labels)
+        {
+            bytes.Add((byte)label.Length);
+            bytes.AddRange(System.Text.Encoding.ASCII.GetBytes(label));
+        }
+        bytes.Add(0);
+        return bytes.ToArray();
+    }
+
+    private static byte[] Record(byte[] ownerName, ushort type, byte[] data)
+    {
+        var bytes = new List<byte>(ownerName);
+        bytes.AddRange(new byte[] { (byte)(type >> 8), (byte)type });       // TYPE
+        bytes.AddRange(new byte[] { 0, 1 });                                // CLASS IN
+        bytes.AddRange(new byte[] { 0, 0, 0, 120 });                        // TTL
+        bytes.AddRange(new byte[] { (byte)(data.Length >> 8), (byte)data.Length });
+        bytes.AddRange(data);
+        return bytes.ToArray();
+    }
+
+    private static byte[] Response(params byte[][] records)
+    {
+        var bytes = new List<byte>
+        {
+            0, 0,                                                   // ID
+            0x84, 0x00,                                             // a response
+            0, 0,                                                   // QDCOUNT
+            (byte)(records.Length >> 8), (byte)records.Length,      // ANCOUNT
+            0, 0, 0, 0,                                             // NSCOUNT, ARCOUNT
+        };
+        foreach (var record in records) bytes.AddRange(record);
+        return bytes.ToArray();
+    }
+
+    private static readonly string Label63 = new string('a', 63);
+
+    [Fact]
+    public void ANameOfExactly255Bytes_IsRead()
+    {
+        // 64 + 64 + 64 + 62 bytes of labels, and the ending zero: 255.
+        var data = Name(Label63, Label63, Label63, new string('b', 61));
+        Assert.Equal(255, data.Length);
+
+        var offset = 0;
+        var name = MdnsScanner.ReadDnsName(data, ref offset);
+
+        Assert.Equal(string.Join(".", Label63, Label63, Label63, new string('b', 61)), name);
+        Assert.Equal(255, offset);
+    }
+
+    [Fact]
+    public void ANameOf256Bytes_IsNotAName_AndTheOffsetStillPassesIt()
+    {
+        var data = Name(Label63, Label63, Label63, new string('b', 62)).Concat(new byte[] { 9, 9 }).ToArray();
+
+        var offset = 0;
+        var name = MdnsScanner.ReadDnsName(data, ref offset);
+
+        Assert.Null(name);
+        Assert.Equal(256, offset);
+    }
+
+    [Fact]
+    public void ARunOfLabelsThatPointsBackAtItself_IsNotAName_ReadDirectlyOrThroughAPointer()
+    {
+        // 200 one-letter labels, then a pointer back to the first of them: a name with no
+        // end. A second name after it is only a pointer to that run.
+        var bytes = new List<byte>();
+        for (var i = 0; i < 200; i++) { bytes.Add(1); bytes.Add((byte)'a'); }
+        bytes.AddRange(new byte[] { 0xC0, 0x00 });
+        bytes.AddRange(new byte[] { 0xC0, 0x00 });
+        var data = bytes.ToArray();
+
+        var offset = 0;
+        Assert.Null(MdnsScanner.ReadDnsName(data, ref offset));
+        Assert.Equal(402, offset);
+
+        Assert.Null(MdnsScanner.ReadDnsName(data, ref offset));
+        Assert.Equal(404, offset);
+    }
+
+    [Fact]
+    public void ARecordWhoseOwnerNameIsTooLong_IsPassedOver_AndTheRecordAfterItIsStillRead()
+    {
+        var tooLong = Name(Enumerable.Repeat("a", 130).ToArray());
+        var packet = Response(
+            Record(tooLong, 12, Name("Ghost", "_googlecast", "_tcp", "local")),
+            Record(Name("_googlecast", "_tcp", "local"), 12, Name("Speaker", "_googlecast", "_tcp", "local")));
+
+        using var scanner = new MdnsScanner();
+        var found = scanner.ParseDnsResponse(packet, IPAddress.Parse("192.168.1.30"), new List<string> { "_googlecast._tcp" });
+
+        var service = Assert.Single(found);
+        Assert.Equal("Speaker", service.Name);
+        Assert.Equal("192.168.1.30", service.IPAddress);
+    }
+
+    [Fact]
+    public void ARecordWhoseTargetNameIsTooLong_IsPassedOver_AndTheRecordAfterItIsStillRead()
+    {
+        var tooLong = Name(Enumerable.Repeat("a", 130).ToArray());
+        var packet = Response(
+            Record(Name("_googlecast", "_tcp", "local"), 12, tooLong),
+            Record(Name("_googlecast", "_tcp", "local"), 12, Name("Speaker", "_googlecast", "_tcp", "local")));
+
+        using var scanner = new MdnsScanner();
+        var found = scanner.ParseDnsResponse(packet, IPAddress.Parse("192.168.1.30"), new List<string> { "_googlecast._tcp" });
+
+        var service = Assert.Single(found);
+        Assert.Equal("Speaker", service.Name);
+    }
+
+    [Fact]
+    public void APacketBuiltToMakeEveryNameEndless_IsParsedQuickly_AndOneLineSaysWhatWasSkipped()
+    {
+        // The first record carries, as data, 16,000 one-letter labels that end in a pointer
+        // back to their own start. Every other record is named by a pointer to that run.
+        const int runStart = 12 + 1 + 10;
+        var run = new List<byte>();
+        for (var i = 0; i < 16000; i++) { run.Add(1); run.Add((byte)'a'); }
+        run.AddRange(new byte[] { (byte)(0xC0 | (runStart >> 8)), (byte)runStart });
+
+        var pointerToRun = new byte[] { (byte)(0xC0 | (runStart >> 8)), (byte)runStart };
+        var records = new List<byte[]> { Record(new byte[] { 0 }, 99, run.ToArray()) };
+        for (var i = 0; i < 2700; i++) records.Add(Record(pointerToRun, 99, Array.Empty<byte>()));
+        var packet = Response(records.ToArray());
+        Assert.True(packet.Length <= 65507, "the packet has to fit one UDP datagram");
+
+        var log = new List<string>();
+        using var scanner = new MdnsScanner((level, message) => log.Add(message));
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var found = scanner.ParseDnsResponse(packet, IPAddress.Parse("192.168.1.30"), new List<string> { "_googlecast._tcp" });
+        var again = scanner.ParseDnsResponse(packet, IPAddress.Parse("192.168.1.30"), new List<string> { "_googlecast._tcp" });
+        clock.Stop();
+
+        Assert.Empty(found);
+        Assert.Empty(again);
+        Assert.True(clock.ElapsedMilliseconds < 5000, $"parsing took {clock.ElapsedMilliseconds} ms");
+        Assert.Contains("2700", Assert.Single(log));
+    }
 }
